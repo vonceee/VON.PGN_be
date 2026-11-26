@@ -226,6 +226,63 @@ class StudyController extends Controller
     }
 
     /**
+     * Bulk delete multiple chapters from the study while keeping at least one chapter.
+     *
+     * WHY: Avoids N sequential HTTP requests and repeated preview syncs when removing
+     *      multiple chapters at once.
+     *
+     * @param  Request  $request  Expects `chapter_ids` (non-empty array of chapter IDs).
+     * @param  Study    $study    Target study resolved via route model binding.
+     * @return \Illuminate\Http\JsonResponse
+     *
+     * ASSUMPTIONS/EDGE CASES:
+     * - Verifies every requested ID belongs to `$study` before deleting.
+     * - Rejects deletion with 422 if all chapters in `$study` would be removed.
+     */
+    public function deleteChapters(Request $request, Study $study)
+    {
+        $this->authorize('manageChapters', $study);
+
+        $validated = $request->validate([
+            'chapter_ids' => 'required|array|min:1',
+            'chapter_ids.*' => 'required|integer|distinct',
+        ]);
+
+        $chapterIds = array_values(array_unique(array_map('intval', $validated['chapter_ids'])));
+
+        return DB::transaction(function () use ($study, $chapterIds) {
+            $matchingIds = $study->chapters()
+                ->whereIn('id', $chapterIds)
+                ->pluck('id')
+                ->all();
+
+            if (count($matchingIds) !== count($chapterIds)) {
+                return response()->json([
+                    'message' => 'One or more chapters do not belong to this study.',
+                ], 404);
+            }
+
+            $totalChapters = $study->chapters()->count();
+            if (count($matchingIds) >= $totalChapters) {
+                return response()->json([
+                    'message' => 'At least one chapter must remain in the study.',
+                ], 422);
+            }
+
+            $deletedCount = $study->chapters()
+                ->whereIn('id', $matchingIds)
+                ->delete();
+
+            $this->syncStudyPreview($study);
+
+            return response()->json([
+                'message' => "{$deletedCount} chapters deleted successfully",
+                'deleted_count' => $deletedCount,
+            ]);
+        });
+    }
+
+    /**
      * Reorder chapters in the study.
      */
     public function reorderChapters(Request $request, Study $study)
